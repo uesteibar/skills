@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""agy-shepherd: watch one Antigravity (agy) TUI agent in a Rex block and report each
+actionable event once. No LLM, stdlib only.
+
+A coordinator session runs `wait` as a background process and wakes when the process
+exits (in Hermes: `terminal(background=true, notify_on_complete=true)`).
+
+  agy-shepherd wait    <session> <block> [--timeout 1h] [--stall 15m] [--poll 20s]
+  agy-shepherd context <session> <block>
+  agy-shepherd status  [session]
+  agy-shepherd usage   [--json]
+
+Exit codes of `wait` (the first line of output is `EVENT <NAME> <session> <block> ...`):
+  0 DONE      turn finished normally
+  1 QUESTION  turn finished and the last text asks the user to decide
+  2 QUOTA     usage, rate or capacity limit (reset time printed when known)
+  3 API_ERROR any other agy, provider or transport error
+  4 BLOCKED   agy waits on a dialog (kind and message printed)
+  5 STALLED   working, but no screen change for --stall
+  6 GONE      block missing or the agy process exited
+  7 TIMEOUT   no event within --timeout (agy may still run)
+  8 STOPPED   a newer wait for the same block replaced this one
+  9 ERROR     rex unreachable 10 polls in a row
+ 64 usage error
+
+Rex reports agy natively (`app: antigravity`: idle, working, done, blocked, error; `msg` is
+the first line of the last answer). A finished turn is reported once, keyed by the record's
+`updated_at`; the first wait on a block treats a turn that is already done as old. The
+full answer comes from the screen. State lives in $AGY_SHEPHERD_STATE_DIR, else
+~/.local/state/agy-shepherd.
+
+`usage` runs `agy -p /usage` and judges the Gemini windows: ok < 80 %, tight >= 80 %,
+exhausted >= 95 %; a window that resets within 15 minutes counts as recovered.
+"""
+import argparse
+import datetime
+import errno
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+EXIT = {"DONE": 0, "QUESTION": 1, "QUOTA": 2, "API_ERROR": 3, "BLOCKED": 4, "STALLED": 5,
+        "GONE": 6, "TIMEOUT": 7, "STOPPED": 8, "ERROR": 9}
+EXIT_USAGE = 64
+PROG = "agy-shepherd"
+APP = "antigravity"
+REX_TIMEOUT = 30
+REX_FAILURE_LIMIT = 10
+EMPTY_STATUS_LIMIT = 3
+ANSWER_LINES = 40
+TAIL_LINES = 20
+
+QUOTA_PATTERN = re.compile(
+    r"quota|rate.?limit|(?<![a-z0-9])429(?![a-z0-9])|resource.?exhausted|capacity.?exhausted|"
+    r"usage limit|too many requests|billing|prepaid|exhausted", re.I)
+RESET_PATTERN = re.compile(r"resets?\s+(?:in|at|on)\s+([^.\n]{3,40})", re.I)
+QUESTION_PHRASES = re.compile(
+    r"\b(should i|shall i|do you want|would you like|want me to|which (?:one|option|approach|way)|"
+    r"how would you like|please (?:choose|confirm|decide|advise|let me know)|need (?:a|your) (?:decision|answer|input|confirmation)|"
+    r"before i proceed|waiting for your|your call|let me know which)\b", re.I)
+OPTION_LINE = re.compile(r"^\s*(?:[-*]\s*)?(?:option\s+[a-z0-9]+\b|\(?[A-Da-d][).]\s)", re.I)
+FENCE = re.compile(r"```.*?```", re.S)
+MARKUP = re.compile(r"[*_`>#]+")
+NOISE = re.compile(r"[\u2800-\u28ff]|\b\d+(?:m\s*)?\d*[smh]\b|\[\d\d:\d\d:\d\d\]")  # spinner, timers, clocks
+RULE = re.compile(r"^\s*[─━]{8,}")
+
+
+def parse_duration(text):
+    m = re.fullmatch(r"\s*(\d+)\s*([smhd]?)\s*", str(text))
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad duration: {text!r} (use 90, 90s, 30m, 2h, 1d)")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def first_line(text, limit=160):
+    text = (text or "").strip()
+    line = text.splitlines()[0] if text else ""
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def clip(text, limit):
+    text = text or ""
+    return text if len(text) <= limit else "…" + text[-(limit - 1):]
+
+
+# ---------------------------------------------------------------- state
+
+def state_dir():
+    base = os.environ.get("AGY_SHEPHERD_STATE_DIR") or os.path.expanduser("~/.local/state/agy-shepherd")
+    private_dir(base)
+    return base
+
+
+def out_dir():
+    path = os.path.join(os.environ.get("TMPDIR") or tempfile.gettempdir(), PROG)
+    private_dir(path)
+    return path
+
+
+class FileError(RuntimeError):
+    pass
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.stat(path)
+    if st.st_uid == os.getuid() and st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def write_private(path, text):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        reason = "it is a symlink" if e.errno == errno.ELOOP else e.strerror
+        raise FileError(f"cannot write {path}: {reason}") from e
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(text)
+
+
+def block_key(session, block):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", f"{session}__{block}")
+
+
+def load_state(key):
+    try:
+        with open(os.path.join(state_dir(), key + ".json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(key, state):
+    path = os.path.join(state_dir(), key + ".json")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".state-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- Rex
+
+class RexError(RuntimeError):
+    pass
+
+
+class RexGone(RexError):
+    pass
+
+
+class Rex:
+    def run(self, *args):
+        try:
+            r = subprocess.run(["rex", *args], capture_output=True, text=True, timeout=REX_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RexError(str(e) or type(e).__name__)
+        if r.returncode == 3 and "not found" in r.stderr:
+            raise RexGone(first_line(r.stderr, 300))
+        if r.returncode != 0:
+            raise RexError(first_line(r.stderr or r.stdout, 300) or f"rex exited {r.returncode}")
+        return r.stdout
+
+    def json(self, *args):
+        try:
+            return json.loads(self.run(*args))
+        except ValueError as e:
+            raise RexError(f"bad JSON from rex: {e}")
+
+    def status(self, session, block):
+        data = self.json("block", "call", "-s", session, "-b", block, "program_status")
+        return [r for r in (data.get("records") or []) if r.get("app", APP) == APP]
+
+    def capture(self, session, block):
+        return self.run("capture", "-s", session, "-b", block, "--trim")
+
+    def sessions(self):
+        return [(s.get("session_id") or s.get("id"), s.get("label", ""))
+                for s in self.json("ls", "--json").get("sessions", [])]
+
+    def blocks(self, session):
+        return self.json("block", "ls", "-s", session, "--json").get("blocks", [])
+
+    def windows(self, session):
+        data = self.json("window", "ls", "-s", session, "--json")
+        return {w.get("window_id"): w.get("label", "") for w in data.get("windows", [])}
+
+
+def alive(pid):
+    return bool(pid) and os.path.exists(f"/proc/{pid}")
+
+
+# ---------------------------------------------------------------- screen and classification
+
+def answer_text(screen):
+    """The last answer: screen lines above the input box (the last horizontal rule pair)."""
+    lines = (screen or "").splitlines()
+    end = len(lines)
+    rules = [i for i, ln in enumerate(lines) if RULE.match(ln)]
+    if len(rules) >= 2:
+        end = rules[-2]
+    elif rules:
+        end = rules[-1]
+    body = [ln.rstrip() for ln in lines[:end]]
+    while body and not body[-1].strip():
+        body.pop()
+    # keep only what follows the last echoed prompt ("> ..." plus its wrapped lines)
+    for i in range(len(body) - 1, -1, -1):
+        if body[i].startswith(">"):
+            j = i + 1
+            while j < len(body) and body[j].strip():
+                j += 1
+            if j < len(body):
+                body = body[j + 1:]
+            break
+    return "\n".join(body[-ANSWER_LINES:]).strip()
+
+
+def screen_tail(screen, n=TAIL_LINES):
+    lines = [ln.rstrip() for ln in (screen or "").splitlines() if ln.strip()]
+    return "\n".join(lines[-n:])
+
+
+def footer_model(screen):
+    m = re.search(r"(Gemini 4 \w+)\s*·\s*(\w+)", screen or "")
+    return f"{m.group(1)} · {m.group(2)}" if m else "?"
+
+
+def screen_signature(screen):
+    return "\n".join(NOISE.sub("", ln).rstrip() for ln in (screen or "").splitlines())
+
+
+def asks_question(text):
+    body = FENCE.sub("", text or "").strip()
+    if not body:
+        return False
+    paragraphs = [p for p in re.split(r"\n\s*\n", body) if p.strip()]
+    last = paragraphs[-1]
+    last_line = MARKUP.sub("", last.strip().splitlines()[-1]).strip().rstrip(")\"'” ")
+    if last_line.endswith("?"):
+        return True
+    if QUESTION_PHRASES.search(last):
+        return True
+    return sum(1 for ln in last.splitlines() if OPTION_LINE.match(ln)) >= 2
+
+
+def classify_error(text):
+    return "QUOTA" if QUOTA_PATTERN.search(text or "") else "API_ERROR"
+
+
+def event_block(event, session, block, record, screen, detail):
+    lines = [f"EVENT {event} {session} {block}", f"state: {record.get('state', '?')} · model: {footer_model(screen)}"]
+    lines += detail
+    if event in ("BLOCKED", "STALLED", "GONE", "API_ERROR", "QUOTA") and screen:
+        lines += ["screen tail:", screen_tail(screen)]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- wait
+
+class Stopped(Exception):
+    pass
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def run_wait(args, rex=None, clock=time.time, sleep=time.sleep, out=say):
+    rex = rex or Rex()
+    session, block = args.session, args.block
+    key = block_key(session, block)
+    state = load_state(key)
+    deadline = clock() + args.timeout
+    failures, last_error, empty = 0, "", 0
+    last_signature, last_progress = None, clock()
+    record, screen = {}, ""
+
+    def finish(event, detail):
+        state["last_event"] = {"name": event, "at": now_iso()}
+        save_state(key, state)
+        out(event_block(event, session, block, record, screen, detail))
+        return EXIT[event]
+
+    def block_exists():
+        try:
+            return any(b.get("block_id") == block for b in rex.blocks(session))
+        except RexError:
+            return True  # do not invent a GONE on a rex hiccup
+
+    while True:
+        try:
+            records = rex.status(session, block)
+            failures = 0
+        except RexGone as e:
+            return finish("GONE", [f"block missing: {e}"])
+        except RexError as e:
+            failures, last_error = failures + 1, str(e)
+            if failures >= REX_FAILURE_LIMIT:
+                return finish("ERROR", [f"rex failed {failures} times in a row: {last_error}"])
+            if clock() >= deadline:
+                return finish("TIMEOUT", [f"last rex error: {last_error}"])
+            sleep(args.poll)
+            continue
+
+        if not records:
+            empty += 1
+            if empty >= EMPTY_STATUS_LIMIT:
+                if block_exists():
+                    empty = 0
+                    sleep(args.poll)
+                    continue
+                return finish("GONE", ["no status records and the block is gone; agy exited"])
+            sleep(min(args.poll, 5))
+            continue
+        empty = 0
+        record = records[0]
+        pid = (record.get("owner") or {}).get("pid")
+        if pid and not alive(pid):
+            return finish("GONE", [f"the agy process (pid {pid}) exited"])
+        try:
+            screen = rex.capture(session, block)
+        except RexError:
+            screen = ""
+        st, marker = record.get("state", ""), str(record.get("updated_at"))
+
+        if "reported" not in state:  # first wait on this block: a finished turn is old
+            state["reported"] = marker if st in ("done", "error") else ""
+            save_state(key, state)
+
+        if st == "blocked":
+            if marker != state.get("reported_blocked"):
+                state["reported_blocked"] = marker
+                return finish("BLOCKED", [f"kind: {record.get('kind', '?')}", f"message: {record.get('msg', '')}"])
+        elif st == "done" and marker != state.get("reported"):
+            state["reported"] = marker
+            text = answer_text(screen) or record.get("msg", "")
+            event = "QUESTION" if asks_question(text) else "DONE"
+            return finish(event, ["question:" if event == "QUESTION" else "last message:", clip(text, 4000)])
+        elif st == "error" and marker != state.get("reported"):
+            state["reported"] = marker
+            err = f"{record.get('msg', '')}\n{screen_tail(screen, 8)}"
+            event = classify_error(err)
+            detail = [f"error: {first_line(record.get('msg', ''), 300)}"]
+            reset = RESET_PATTERN.search(err)
+            if reset:
+                detail.append(f"resets: {reset.group(1).strip()}")
+            return finish(event, detail)
+
+        t = clock()
+        signature = (screen_signature(screen), st)
+        if signature != last_signature:
+            last_signature, last_progress = signature, t
+        if args.stall and st == "working" and t - last_progress >= args.stall:
+            return finish("STALLED", [f"working, no screen change for {int(t - last_progress)}s"])
+        if t >= deadline:
+            return finish("TIMEOUT", [f"state: {st}", f"no event in {args.timeout}s; agy may still be running"])
+        sleep(args.poll)
+
+
+def alive_wait(pid, session, block):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+    except OSError:
+        return False
+    return any(a.endswith(PROG) for a in argv) and "wait" in argv and session in argv and block in argv
+
+
+def replace_previous_wait(session, block):
+    pidfile = os.path.join(state_dir(), block_key(session, block) + ".pid")
+    try:
+        with open(pidfile) as f:
+            old = int(f.read().strip())
+    except (OSError, ValueError):
+        old = None
+    if old and old != os.getpid() and alive_wait(old, session, block):
+        os.kill(old, signal.SIGTERM)
+        for _ in range(50):
+            if not alive_wait(old, session, block):
+                break
+            time.sleep(0.1)
+        say(f"replaced previous wait pid={old}")
+    write_private(pidfile, str(os.getpid()))
+    return pidfile
+
+
+def cmd_wait(args):
+    try:
+        pidfile = replace_previous_wait(args.session, args.block)
+    except FileError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return EXIT["ERROR"]
+
+    def on_signal(signum, _frame):
+        raise Stopped(signal.Signals(signum).name)
+
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, on_signal)
+    say(f"watching {args.session} {args.block} timeout={args.timeout}s stall={args.stall}s "
+        f"poll={args.poll}s pid={os.getpid()}")
+    try:
+        code = run_wait(args)
+    except Stopped as e:
+        say(f"EVENT STOPPED {args.session} {args.block} by {e} (replaced by a newer wait or killed)")
+        code = EXIT["STOPPED"]
+    finally:
+        try:
+            with open(pidfile) as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.remove(pidfile)
+        except OSError:
+            pass
+    return code
+
+
+# ---------------------------------------------------------------- context / status
+
+def git(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"(git failed: {e})"
+    return (r.stdout or r.stderr).rstrip()
+
+
+def cmd_context(args, rex=None):
+    rex = rex or Rex()
+    try:
+        records = rex.status(args.session, args.block)
+        screen = rex.capture(args.session, args.block)
+    except RexError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return EXIT["ERROR"]
+    if not records:
+        print(f"{PROG}: no status records for this block (agy not running)", file=sys.stderr)
+        return EXIT["GONE"]
+    record = records[0]
+    pid = (record.get("owner") or {}).get("pid")
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except (OSError, TypeError):
+        cwd = ""
+    md = [f"# Agy context {args.session} {args.block}",
+          f"state: {record.get('state')} · model: {footer_model(screen)}", f"worktree: {cwd or '?'}", ""]
+    if record.get("state") == "error":
+        md += ["## Last error", record.get("msg", ""), ""]
+    md += ["## Last answer (from the screen)", answer_text(screen) or record.get("msg", "") or "(none)", ""]
+    if cwd:
+        md += ["## git status -sb", git(cwd, "status", "-sb"), "", "## git log --oneline -5",
+               git(cwd, "log", "--oneline", "-5"), ""]
+    text = "\n".join(md).rstrip() + "\n"
+    path = os.path.join(out_dir(), f"context-{block_key(args.session, args.block)}-{int(time.time())}.md")
+    try:
+        write_private(path, text)
+    except FileError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return EXIT["ERROR"]
+    print(text + f"\nsaved: {path}")
+    return 0
+
+
+def cmd_status(args):
+    rex = Rex()
+    try:
+        sessions = [(sid, label) for sid, label in rex.sessions() if not args.session or args.session in (sid, label)]
+    except RexError as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return EXIT["ERROR"]
+    for sid, _label in sessions:
+        try:
+            windows, blocks = rex.windows(sid), rex.blocks(sid)
+        except RexError:
+            continue
+        for b in blocks:
+            bid = b.get("block_id")
+            try:
+                records = rex.status(sid, bid)
+            except RexError:
+                continue
+            if not records:
+                continue
+            key = block_key(sid, bid)
+            last = (load_state(key).get("last_event") or {}).get("name", "none")
+            try:
+                with open(os.path.join(state_dir(), key + ".pid")) as f:
+                    pid = int(f.read().strip())
+                wait = str(pid) if alive_wait(pid, sid, bid) else "none"
+            except (OSError, ValueError):
+                wait = "none"
+            label = windows.get(b.get("window_id")) or b.get("label", "")
+            print(f"[{label}] {sid} {bid} state={records[0].get('state')} last={last} wait={wait}")
+    return 0
+
+
+# ---------------------------------------------------------------- usage
+
+USAGE_LINE = re.compile(r"^(?P<group>.+?)\t(?P<window>.+?)\t(?P<remaining>\d+)%\t(?P<reset>\S*)\s*$")
+
+
+def parse_usage(text, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    rows = []
+    for line in text.splitlines():
+        m = USAGE_LINE.match(line)
+        if not m:
+            continue
+        minutes = None
+        try:
+            dt = datetime.datetime.fromisoformat(m["reset"].replace("Z", "+00:00"))
+            minutes = round((dt - now).total_seconds() / 60)
+        except ValueError:
+            pass
+        rows.append({"group": m["group"], "window": re.sub(r"\s*Remaining$", "", m["window"]),
+                     "used_pct": 100 - int(m["remaining"]), "reset": m["reset"], "minutes_to_reset": minutes})
+    return rows
+
+
+def verdict(rows, group="Gemini Models"):
+    """Worst window of the Gemini group; a window resetting within 15 minutes counts as recovered."""
+    worst = 0
+    for r in rows:
+        if r["group"] != group:
+            continue
+        if r["used_pct"] >= 95 and r["minutes_to_reset"] is not None and 0 <= r["minutes_to_reset"] <= 15:
+            continue
+        worst = max(worst, r["used_pct"])
+    return "exhausted" if worst >= 95 else "tight" if worst >= 80 else "ok", worst
+
+
+def cmd_usage(args):
+    try:
+        r = subprocess.run(["agy", "-p", "/usage"], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"{PROG}: agy -p /usage failed: {e}", file=sys.stderr)
+        return EXIT["ERROR"]
+    rows = parse_usage(r.stdout)
+    if not rows:
+        print(f"{PROG}: could not parse /usage output", file=sys.stderr)
+        return EXIT["ERROR"]
+    state, worst = verdict(rows)
+    if args.json:
+        print(json.dumps({"provider": "agy", "state": state, "worst_used_pct": worst, "read_at": now_iso(),
+                          "windows": rows}))
+    else:
+        for row in rows:
+            note = "" if row["group"] == "Gemini Models" else "  (not counted)"
+            print(f"{row['group']} · {row['window']}: {row['used_pct']}% used, resets {row['reset'] or '?'}{note}")
+        print(f"agy (Gemini): {state} (worst window {worst}% used, read {now_iso()})")
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+
+
+def build_parser():
+    p = Parser(prog=PROG, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=Parser)
+    w = sub.add_parser("wait", help="block until the first actionable event")
+    w.add_argument("session")
+    w.add_argument("block")
+    w.add_argument("--timeout", type=parse_duration, default=parse_duration("1h"))
+    w.add_argument("--stall", type=parse_duration, default=parse_duration("15m"),
+                   help="working with no screen change for this long is STALLED (0 disables)")
+    w.add_argument("--poll", type=parse_duration, default=20, help="poll interval (default 20s)")
+    c = sub.add_parser("context", help="save and print the last answer and git state")
+    c.add_argument("session")
+    c.add_argument("block")
+    s = sub.add_parser("status", help="one line per agy block; changes no state")
+    s.add_argument("session", nargs="?")
+    u = sub.add_parser("usage", help="read agy's quota and judge it (ok/tight/exhausted)")
+    u.add_argument("--json", action="store_true")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return {"wait": cmd_wait, "context": cmd_context, "status": cmd_status, "usage": cmd_usage}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

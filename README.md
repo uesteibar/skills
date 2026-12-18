@@ -1,8 +1,8 @@
 # skills
 
 Agent skills I use day to day with Pi, Claude, Codex and Hermes. Each skill is
-a folder in `skills/` with a `SKILL.md`. Three skills assume Hermes by default
-(`pr-shepherd`, `pi-shepherd` and `skill-housekeeping`); the others work with
+a folder in `skills/` with a `SKILL.md`. Four skills assume Hermes by default
+(`pr-shepherd`, `pi-shepherd`, `claude-shepherd` and `skill-housekeeping`); the others work with
 any agent that reads the Agent Skills format. Read a skill before you use it.
 
 ## Skills
@@ -18,6 +18,8 @@ install the skill.
 | [`pr-creation`](docs/pr-creation.md) | Write and update GitHub PRs that a reviewer grasps in a minute. |
 | [`pr-shepherd`](docs/pr-shepherd.md) | Watch an open PR through CI and review, and route each event. |
 | [`pi-shepherd`](docs/pi-shepherd.md) | Watch a Pi agent in a Rex block, and route each event. |
+| [`claude-shepherd`](docs/claude-shepherd.md) | Watch a Claude Code agent in a Rex block, and route each event. |
+| [`agy-shepherd`](docs/agy-shepherd.md) | Watch an Antigravity (`agy`) agent in a Rex block, route each event, and read its quota. |
 | [`review-outline`](docs/review-outline.md) | Summarise a PR or diff as an outline a reviewer can read instead of the code. |
 | [`verification-evidence`](docs/verification-evidence.md) | Capture proof while verifying a change, so the PR can report it without reruns. |
 | [`test-driven-development`](docs/test-driven-development.md) | Test-first workflow with focused red-green cycles. |
@@ -53,11 +55,13 @@ description to the prompt.
 ## Requirements
 
 - **`gh` (GitHub CLI), authenticated:** `pr-creation`, `pr-shepherd`, `review-outline`.
-- **Python 3 (standard library only):** the scripts of `pr-shepherd`, `pi-shepherd` and `skill-housekeeping`.
-- **Rex CLI:** `pi-shepherd`.
+- **Python 3 (standard library only):** the scripts of `pr-shepherd`, `pi-shepherd`, `claude-shepherd`, `agy-shepherd` and `skill-housekeeping`.
+- **Rex CLI:** `pi-shepherd`, `claude-shepherd`, `agy-shepherd`.
+- **Linux:** `pi-shepherd`, `claude-shepherd` and `agy-shepherd` read `/proc` to find the agent process.
+- **`agy` (Antigravity CLI):** `agy-shepherd`.
 - **Chrome or Chromium:** `architecture-infographic` (rendering).
 - **PostHog connector:** `posthog-product-analytics`.
-- **Hermes:** `pr-shepherd`, `pi-shepherd` and `skill-housekeeping` keep state or find skill folders under `$HERMES_HOME` by default. Each has an environment variable or option to change that; see its page.
+- **Hermes:** `pr-shepherd`, `pi-shepherd`, `claude-shepherd` and `skill-housekeeping` keep state or find skill folders under `$HERMES_HOME` by default. Each has an environment variable or option to change that; see its page.
 
 Skills that call each other: `pr-creation` uses `review-outline` and the records from `verification-evidence`; `mobile-product-design` coordinates `apple-ios-design` and `material-android-design`. `landing-design` uses `ui-design`, `find-icon-opportunities` and `verification-evidence`, plus Emil Kowalski's animation skills from [emilkowalski/skills](https://github.com/emilkowalski/skills) (not in this repository).
 
