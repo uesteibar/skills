@@ -72,33 +72,24 @@ Skills that call each other: `pr-creation` uses `review-outline` and the records
 
 ## Install
 
-Two options. Skills run with your agent's permissions: read a skill before you
-install it.
+Skills run with your agent's permissions: read a skill before you install it.
 
-1. **`npx skills add`** (the skills.sh CLI). It creates one copy in `~/.agents/skills` and links
-   Claude to it:
+Clone this repository and run **`./install`**. It links each skill into
+`~/.agents/skills` (Pi and Codex) and `~/.claude/skills` (Claude):
 
-   ```bash
-   npx skills add uesteibar/skills --skill pr-creation -g -a claude-code -a pi -a codex
-   npx skills add uesteibar/skills --list
-   ```
+```bash
+./install --dry-run              # preview every link
+./install pr-creation            # one skill, both agents
+./install --uninstall            # remove what this repo installed
+```
 
-2. **`./install`** (this repo's script). It links each skill into
-   `~/.agents/skills` (Pi and Codex) and `~/.claude/skills` (Claude):
+If a target directory is a symlink to another repo, `./install` refuses to
+write into it (exit 3). If only a parent of the target is a symlink (for
+example `~/.claude` linked from a dotfiles repo), it continues and prints a
+`note` line on stderr with the resolved destination.
 
-   ```bash
-   ./install --dry-run              # preview every link
-   ./install pr-creation            # one skill, both agents
-   ./install --uninstall            # remove what this repo installed
-   ```
-
-   If a target directory is a symlink to another repo, `./install` refuses to
-   write into it (exit 3). If only a parent of the target is a symlink (for
-   example `~/.claude` linked from a dotfiles repo), it continues and prints a
-   `note` line on stderr with the resolved destination.
-
-   `./install` needs a `readlink` that supports `-f` (GNU coreutils; recent
-   macOS versions include it; otherwise install GNU coreutils).
+`./install` needs a `readlink` that supports `-f` (GNU coreutils; recent
+macOS versions include it; otherwise install GNU coreutils).
 
 ## License
 
